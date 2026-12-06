@@ -58,7 +58,11 @@ def gdown_fetch(file_id: str, out: Path) -> None:
         return
     cmd = [sys.executable, "-m", "gdown", file_id, "-O", str(out)]
     print(f"[fetch] gdown {file_id} -> {out.name}")
-    for attempt in (1, 2, 3):
+    for attempt, backoff in enumerate((0, 10, 45), start=1):
+        if backoff:
+            import time
+
+            time.sleep(backoff)
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
             return
