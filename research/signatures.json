@@ -1,0 +1,62 @@
+{
+  "status": "PENDING_RE_ANALYSIS",
+  "anchor": "1.26.66.1",
+  "builds": ["1.26.66.1", "1.26.60.4"],
+  "signatures": [
+    {
+      "id": "LevelTick",
+      "name": "Level::tick",
+      "mangled": "_ZN5Level4tickEv",
+      "pattern": null,
+      "num_instructions": null,
+      "rvas": {},
+      "verification": {},
+      "status": "PENDING",
+      "evidence": "awaiting CI RE pipeline (dynsym/vtable-slot/string-xref evidence)"
+    },
+    {
+      "id": "ServerLevelTick",
+      "name": "ServerLevel::tick",
+      "mangled": "_ZN11ServerLevel4tickEv",
+      "pattern": null,
+      "num_instructions": null,
+      "rvas": {},
+      "verification": {},
+      "status": "PENDING",
+      "evidence": "awaiting CI RE pipeline"
+    },
+    {
+      "id": "LevelGetTime",
+      "name": "Level::getTime",
+      "mangled": "_ZN5Level7getTimeEv",
+      "pattern": null,
+      "num_instructions": null,
+      "rvas": {},
+      "verification": {},
+      "status": "PENDING",
+      "evidence": "awaiting CI RE pipeline"
+    },
+    {
+      "id": "LevelSetTime",
+      "name": "Level::setTime",
+      "mangled": "_ZN5Level7setTimeEi",
+      "pattern": null,
+      "num_instructions": null,
+      "rvas": {},
+      "verification": {},
+      "status": "PENDING",
+      "evidence": "awaiting CI RE pipeline"
+    },
+    {
+      "id": "ServerLevelRtti",
+      "name": "_ZTS11ServerLevel",
+      "mangled": "",
+      "pattern": "31 31 53 65 72 76 65 72 4C 65 76 65 6C 00",
+      "num_instructions": null,
+      "rvas": {},
+      "verification": {},
+      "status": "PENDING",
+      "evidence": "RTTI typeinfo-name payload string (data signature; stable across 1.26.6x)"
+    }
+  ]
+}

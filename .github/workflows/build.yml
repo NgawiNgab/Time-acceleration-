@@ -1,0 +1,166 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - "arena/**"
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: Host tests + cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run host unit tests + full-source cross-check
+        run: ./scripts/build_and_test.sh
+
+      - name: Synthetic two-build RE pipeline test (pyelftools + capstone)
+        run: |
+          pip install -r scripts/requirements.txt --quiet
+          python3 -m scripts.re.synthetic_test
+
+  re-analysis:
+    name: RE pipeline (fetch + analyze + signatures)
+    runs-on: ubuntu-latest
+    needs: tests
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install RE toolchain (pyelftools + capstone + gdown; no Ghidra)
+        run: pip install -r scripts/requirements.txt
+
+      - name: Fetch libminecraftpe.so (1.26.66.1 anchor + 1.26.60.4 validation)
+        run: python3 -m scripts.re.run_pipeline --mode fetch --work build/re
+
+      - name: Static analysis report (RTTI / vtables / xrefs / dynsym)
+        run: python3 -m scripts.re.run_pipeline --mode analyze --work build/re
+
+      - name: Generate cross-version AOB signatures (dlsym-first, AOB fallback)
+        run: python3 -m scripts.re.run_pipeline --mode generate --work build/re
+
+      - name: Verification gate (exactly 1 unique match per build at the RVA)
+        run: python3 -m scripts.re.run_pipeline --mode verify --work build/re
+
+      - name: Regenerate SignatureTable.inc (SSOT drift check)
+        run: |
+          python3 -m scripts.re.gen_header.py
+          if ! git diff --exit-code -- src/tac/re/SignatureTable.inc; then
+            echo "::warning::SignatureTable.inc drifted from research/signatures.json"
+          fi
+
+      - name: Upload RE evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: re-evidence
+          path: |
+            build/re/fetched.json
+            build/re/analysis.json
+            build/re/*/manifest.json
+            research/signatures.json
+          if-no-files-found: warn
+
+  native:
+    name: arm64-v8a build + levipack
+    runs-on: ubuntu-latest
+    needs: tests
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install zip
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      # Runner images may not carry sdkmanager on PATH anymore — bootstrap
+      # cmdline-tools from dl.google.com if needed, then install the NDK.
+      - name: Bootstrap Android cmdline-tools
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/clt.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          echo "::notice::cmdline-tools ready at $SDKM"
+
+      - name: Install Android NDK
+        run: |
+          NDK_ROOT=""
+          # 1) Reuse a preinstalled NDK when present (fastest).
+          if [ -d "$ANDROID_HOME/ndk" ]; then
+            for v in $(ls -1 "$ANDROID_HOME/ndk" | sort -V | tail -3); do
+              if [ -x "$ANDROID_HOME/ndk/$v/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ] || \
+                 [ -x "$ANDROID_HOME/ndk/$v/bin/clang++" ] || \
+                 [ -x "$ANDROID_HOME/ndk/$v/toolchain/llvm/bin/clang++" ]; then
+                NDK_ROOT="$ANDROID_HOME/ndk/$v"; break
+              fi
+            done
+          fi
+          # 2) Fall back to downloading r28b.
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT="$ANDROID_HOME/android-ndk-r28b"
+            curl -fsSL -o /tmp/ndk.zip \
+              "https://dl.google.com/android/repository/android-ndk-r28b-linux.zip"
+            unzip -q /tmp/ndk.zip -d "$ANDROID_HOME"
+            rm -f /tmp/ndk.zip
+          fi
+          CLANG="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          [ -x "$CLANG" ] || CLANG="$NDK_ROOT/toolchain/llvm/bin/clang++"
+          [ -x "$CLANG" ] || CLANG="$NDK_ROOT/bin/clang++"
+          [ -x "$CLANG" ] || { echo "::error::NDK clang++ missing"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          "$CLANG" --version
+
+      - name: Build native lib + package
+        run: ./scripts/build_and_test.sh --native
+
+      - name: Audit packaged arm64-v8a dynamic symbols
+        run: |
+          unzip -q build/TimeAcceleration-1.0.0.levipack -d build/pkg-audit
+          ./scripts/audit_preloader_symbols.sh \
+              build/pkg-audit/TimeAcceleration/libTimeAcceleration.so
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TimeAcceleration-levipack
+          path: build/TimeAcceleration-1.0.0.levipack
+          if-no-files-found: error
+
+  release:
+    name: Publish levipack release
+    runs-on: ubuntu-latest
+    needs: native
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TimeAcceleration-levipack
+          path: .
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TimeAcceleration-1.0.0.levipack

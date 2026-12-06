@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "id": "timeaccel",
+  "version": "1.0.0",
+  "minecraft_versions": [
+    "1.26.6X.X"
+  ],
+  "info": {
+    "name": "Time Accelerator",
+    "author": "NgawiNgab",
+    "description": "Native LeviLauncher QoL mod that accelerates the world clock of local/host Minecraft Bedrock 1.26.6x worlds: 1x-100x speed multiplier and instant +1 day skips.",
+    "homepage_url": "https://github.com/NgawiNgab/Time-acceleration-",
+    "tags": [
+      "Utility",
+      "QoL"
+    ]
+  },
+  "release_assets": {
+    "include": [
+      "*.levipack",
+      "*.so"
+    ],
+    "labels": {
+      "TimeAcceleration-1.0.0.levipack": "LeviPack",
+      "libTimeAcceleration.so": "Native library"
+    }
+  }
+}
