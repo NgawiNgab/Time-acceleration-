@@ -68,7 +68,9 @@ def gdown_fetch(file_id: str, out: Path) -> None:
             return
         print(f"[fetch] attempt {attempt} failed:\n{r.stdout[-500:]}\n{r.stderr[-500:]}")
         out.unlink(missing_ok=True)
-    raise RuntimeError(f"gdown failed for {file_id}")
+    raise RuntimeError(
+        f"gdown failed for {file_id}: "
+        f"stdout_tail={r.stdout[-400:]!r} stderr_tail={r.stderr[-400:]!r}")
 
 
 def extract_aarch64_lib(zip_path: Path, out_dir: Path) -> Path:

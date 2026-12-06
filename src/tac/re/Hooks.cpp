@@ -75,14 +75,18 @@ void HookManager::onTick(void *level) {
     const AcceleratorCore::TickPlan plan = mCore->consumeTickPlan();
     if (plan.extraTicks <= 0) return;
 
-    const auto getTime = reinterpret_cast<GetTimeFn>(api.getTime);
-    const auto setTime = reinterpret_cast<SetTimeFn>(api.setTime);
+    // Tick const& Level::getCurrentTick(level) -> int64_t* to the engine's
+    // own per-tick world-time field (LevelData::mTime, int64 at +0x2f0 —
+    // verified against both anchor builds; see research/signatures.json).
+    const auto getTimeRef = reinterpret_cast<GetTimeRefFn>(api.getTimeRef);
+    std::int64_t *pTime = getTimeRef(level);
+    if (pTime == nullptr) return;
 
-    const std::int64_t current = getTime(level);
+    const std::int64_t current = *pTime;
     const std::int64_t next = current + clampTickDelta(plan.extraTicks);
-    if (next == current) return;
+    if (next == current || next < 0) return;
+    *pTime = next;
 
-    setTime(level, next);
     if (plan.consumedSkipTicks > 0) {
         logInfo("day skip applied: %lld ticks (time %lld -> %lld)",
                 (long long)plan.consumedSkipTicks, (long long)current,

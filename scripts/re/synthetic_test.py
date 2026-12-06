@@ -124,6 +124,13 @@ def build_fake_build(out: Path, fn_tick: int, fn_get: int, fn_set: int,
     struct.pack_into("<Q", data, ztv - DATA_VADDR + 16, fn_tick)   # slot0
     struct.pack_into("<Q", data, ztv - DATA_VADDR + 24, fn_get)    # slot1
     struct.pack_into("<Q", data, ztv - DATA_VADDR + 32, fn_set)    # slot2
+    # Real vtables have many more slots; >= 8 exec slots are required for the
+    # survey's primary-vtable selection (see rtti_survey).
+    extra_slots = [fn_tick + 0x100, fn_tick + 0x140, fn_get + 0x40,
+                   fn_set + 0x40, fn_tick + 0x200, fn_tick + 0x240,
+                   fn_get + 0x80, fn_set + 0x80]
+    for idx, target in enumerate(extra_slots, start=3):
+        struct.pack_into("<Q", data, ztv - DATA_VADDR + 16 + 8 * idx, target)
     struct.pack_into("<I", data, g_time_va - DATA_VADDR, 24000)
 
     # RELATIVE relocations turn the in-file pointers into real vaddrs.
@@ -134,7 +141,8 @@ def build_fake_build(out: Path, fn_tick: int, fn_get: int, fn_set: int,
         (ztv + 16, fn_tick),
         (ztv + 24, fn_get),
         (ztv + 32, fn_set),
-    ]
+    ] + [(ztv + 16 + 8 * idx, target)
+         for idx, target in enumerate(extra_slots, start=3)]
     rela_entry = struct.Struct("<QQq")
     rela = b"".join(rela_entry.pack(off, (1 << 32) | R_AARCH64_RELATIVE, add)
                     for off, add in relocs)
@@ -153,10 +161,10 @@ def build_fake_build(out: Path, fn_tick: int, fn_get: int, fn_set: int,
                       for n, v, s in syms)
 
     rela_va = DATA_VADDR + 0x800
-    dynsym_va = DATA_VADDR + 0x900
-    dynstr_va = DATA_VADDR + 0xA00
+    dynsym_va = DATA_VADDR + 0xC00
+    dynstr_va = DATA_VADDR + 0xE00
 
-    data_blob = bytearray(0x1000)
+    data_blob = bytearray(0x2000)
     for va, blob in ((DATA_VADDR, bytes(data[:0x400])), (rela_va, rela),
                      (dynsym_va, dynsym), (dynstr_va, dynstr)):
         data_blob[va - DATA_VADDR: va - DATA_VADDR + len(blob)] = blob

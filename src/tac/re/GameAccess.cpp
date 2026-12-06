@@ -90,6 +90,35 @@ std::uintptr_t findDataString(const char *moduleName, const char *needle) {
     return 0;
 }
 
+/**
+ * @brief Finds EVERY NUL-terminated occurrence of `needle` in the module's
+ *        data mappings. Symbol-string tables may contain the same payload as
+ *        a substring of "_ZTS5Level"/"_ZTV5Level" etc.; the caller validates
+ *        each candidate through the pointer-chain walk.
+ */
+std::size_t findDataStringAll(const char *moduleName, const char *needle,
+                              std::uintptr_t *out, std::size_t maxOut) {
+    DataRange ranges[16];
+    const std::size_t n = findDataRanges(moduleName, ranges, 16);
+    if (n == 0) return 0;
+    const std::size_t len = std::strlen(needle);
+    std::size_t count = 0;
+    for (std::size_t r = 0; r < n && count < maxOut; ++r) {
+        const auto *p = reinterpret_cast<const std::uint8_t *>(ranges[r].start);
+        const std::size_t size = ranges[r].end - ranges[r].start;
+        if (size < len + 1) continue;
+        for (std::size_t i = 0; i + len < size; ++i) {
+            if (p[i] == static_cast<std::uint8_t>(needle[0]) &&
+                std::memcmp(p + i, needle, len) == 0 && p[i + len] == 0) {
+                out[count++] = ranges[r].start + i;
+                i += len; // skip past this match
+                if (count >= maxOut) break;
+            }
+        }
+    }
+    return count;
+}
+
 /** Counts qwords equal to `value` inside the data ranges; stores first hit. */
 std::size_t findDataQword(const char *moduleName, std::uintptr_t value,
                           std::uintptr_t *firstHit) {
@@ -106,44 +135,49 @@ std::size_t findDataQword(const char *moduleName, std::uintptr_t value,
 }
 
 /**
- * @brief RTTI walk: "11ServerLevel" (_ZTS) -> _ZTI (points at _ZTS) -> vtable
- *        typeinfo slot (points at _ZTI) -> vptr address point.
+ * @brief RTTI walk: "<mangled payload>" (_ZTS) -> _ZTI (points at _ZTS) ->
+ *        vtable typeinfo slot (points at _ZTI) -> vptr address point.
  *
  * Runtime memory already contains relocated pointers, so the two qword scans
- * below find the typeinfo object and the vtable that references it.
+ * below find the typeinfo object and the vtable that references it. The
+ * payload string is the class name length-prefix as stored by the compiler,
+ * e.g. "5Level", "11ServerLevel".
  */
-std::uintptr_t findServerLevelVptr(const char *moduleName) {
-    // "_ZTS11ServerLevel" storage holds the mangled-name payload string
-    // ("11ServerLevel") followed by NUL.
-    const std::uintptr_t zts = findDataString(moduleName, "11ServerLevel");
-    if (zts == 0) {
-        logWarn("RTTI: _ZTS11ServerLevel string not found");
-        return 0;
-    }
-    logInfo("RTTI: _ZTS11ServerLevel at 0x%lx", (unsigned long)zts);
+bool addrInExecRanges(const char *moduleName, std::uintptr_t addr);
 
-    std::uintptr_t ztiSlot = 0;
-    const std::size_t ztiRefs = findDataQword(moduleName, zts, &ztiSlot);
-    if (ztiRefs == 0) {
-        logWarn("RTTI: no pointer to _ZTS11ServerLevel (typeinfo)");
+std::uintptr_t findClassVptr(const char *moduleName, const char *className,
+                             std::size_t requiredSlot) {
+    std::uintptr_t ztsCandidates[8] = {};
+    const std::size_t nCands =
+        findDataStringAll(moduleName, className, ztsCandidates, 8);
+    if (nCands == 0) {
+        logWarn("RTTI: _ZTS%s string not found", className);
         return 0;
     }
-    const std::uintptr_t zti = ztiSlot - 8; // _ZTI = { vptr, name_ptr }
-    logInfo("RTTI: _ZTI11ServerLevel at 0x%lx (%zu refs)", (unsigned long)zti,
-            ztiRefs);
-
-    std::uintptr_t vtiSlot = 0;
-    const std::size_t vtRefs = findDataQword(moduleName, zti, &vtiSlot);
-    if (vtRefs == 0) {
-        logWarn("RTTI: no vtable references _ZTI11ServerLevel");
-        return 0;
+    for (std::size_t c = 0; c < nCands; ++c) {
+        const std::uintptr_t zts = ztsCandidates[c];
+        std::uintptr_t ztiSlot = 0;
+        if (findDataQword(moduleName, zts, &ztiSlot) == 0) continue;
+        const std::uintptr_t zti = ztiSlot - 8; // _ZTI = { vptr, name_ptr }
+        std::uintptr_t vtiSlot = 0;
+        if (findDataQword(moduleName, zti, &vtiSlot) == 0) continue;
+        const std::uintptr_t vptr = vtiSlot + 8; // _ZTV+16 address point
+        // Validate: the required slot must hold an executable pointer.
+        const void *slotFn =
+            *reinterpret_cast<const void *const *>(vptr + 8 * requiredSlot);
+        if (!addrInExecRanges(moduleName,
+                              reinterpret_cast<std::uintptr_t>(slotFn))) {
+            logWarn("RTTI: %s candidate 0x%lx rejected (slot %zu not exec)",
+                    className, (unsigned long)vptr, requiredSlot);
+            continue;
+        }
+        logInfo("RTTI: _ZTS%s at 0x%lx, _ZTI at 0x%lx, vptr 0x%lx",
+                className, (unsigned long)zts, (unsigned long)zti,
+                (unsigned long)vptr);
+        return vptr;
     }
-    // First _ZTV slot layout: [+0] offset-to-top, [+8] &_ZTI, [+16] fns.
-    // Objects store the address point _ZTV+16 == (slot holding &_ZTI) + 8.
-    const std::uintptr_t vptr = vtiSlot + 8;
-    logInfo("RTTI: ServerLevel vptr 0x%lx (%zu vtable refs)",
-            (unsigned long)vptr, vtRefs);
-    return vptr;
+    logWarn("RTTI: no %s candidate passed vtable-slot validation", className);
+    return 0;
 }
 
 bool addrInExecRanges(const char *moduleName, std::uintptr_t addr) {
@@ -205,62 +239,85 @@ bool resolveGameApi(TimeApi &api) {
     }
     logInfo("libminecraftpe.so base = 0x%lx", (unsigned long)api.base);
 
-    // ---- per-signature resolution (dlsym first, AOB fallback) --------------
-    auto resolveOne = [&](SignatureId id) -> void * {
-        const SignatureDefinition &def = kSignatureDefinitions[static_cast<std::size_t>(id)];
-        void *p = resolveViaDlsym(def.mangled.data(), kLib, api.base);
-        if (p != nullptr) {
-            logInfo("resolved %s via dlsym (%s) at 0x%lx", def.name.data(),
-                    def.mangled.data(), (unsigned long)p);
-            return p;
+    // ---- build-family guard (AOB, exactly-once each) -----------------------
+    // The LevelData::mTime accessor family proves this binary matches the
+    // analyzed 1.26.6x family (time field at LevelData+0x2f0). If a future
+    // build moved the field, these fail and the mod stays inert instead of
+    // writing through a wrong offset.
+    const SignatureDefinition &incDef =
+        kSignatureDefinitions[static_cast<std::size_t>(SignatureId::LevelDataIncrementTime)];
+    const SignatureDefinition &refDef =
+        kSignatureDefinitions[static_cast<std::size_t>(SignatureId::LevelDataGetTimeRef)];
+    void *inc = resolveViaAob(kLib, incDef.pattern, incDef.name.data());
+    void *ref = resolveViaAob(kLib, refDef.pattern, refDef.name.data());
+    if (inc == nullptr || ref == nullptr) {
+        logError("LevelData time-accessor family not found "
+                 "(increment=%p timeRef=%p) — unsupported build", inc, ref);
+        return false;
+    }
+
+    // ---- RTTI vtable-slot binding ------------------------------------------
+    const SignatureDefinition &tickDef =
+        kSignatureDefinitions[static_cast<std::size_t>(SignatureId::LevelTick)];
+    const SignatureDefinition &curDef =
+        kSignatureDefinitions[static_cast<std::size_t>(SignatureId::LevelGetCurrentTick)];
+
+    // dlsym first (honored by the task; both are stripped in current builds).
+    void *tickDirect =
+        resolveViaDlsym(tickDef.mangled.data(), kLib, api.base);
+    api.levelVptr = reinterpret_cast<void *>(
+        findClassVptr(kLib, tickDef.rtiName.data(), tickDef.vtableSlot));
+    if (api.levelVptr != nullptr) {
+        const auto vptrAddr = reinterpret_cast<std::uintptr_t>(api.levelVptr);
+        const void *slotTick =
+            *reinterpret_cast<const void *const *>(vptrAddr +
+                                                   8 * tickDef.vtableSlot);
+        const void *slotCur =
+            *reinterpret_cast<const void *const *>(vptrAddr +
+                                                   8 * curDef.vtableSlot);
+        if (addrInExecRanges(kLib,
+                             reinterpret_cast<std::uintptr_t>(slotTick)) &&
+            addrInExecRanges(kLib,
+                             reinterpret_cast<std::uintptr_t>(slotCur))) {
+            api.hookTarget = const_cast<void *>(slotTick);
+            api.getTimeRef = const_cast<void *>(slotCur);
+            logInfo("vtable binding: Level::tick [slot %zu] at 0x%lx, "
+                    "getCurrentTick [slot %zu] at 0x%lx",
+                    static_cast<std::size_t>(tickDef.vtableSlot),
+                    (unsigned long)slotTick,
+                    static_cast<std::size_t>(curDef.vtableSlot),
+                    (unsigned long)slotCur);
         }
-        p = resolveViaAob(kLib, def.pattern, def.name.data());
-        if (p != nullptr) {
-            logInfo("resolved %s via AOB at 0x%lx", def.name.data(),
-                    (unsigned long)p);
-        }
-        return p;
-    };
-
-    void *levelTick = resolveOne(SignatureId::LevelTick);
-    void *serverLevelTick = resolveOne(SignatureId::ServerLevelTick);
-    api.getTime = resolveOne(SignatureId::LevelGetTime);
-    api.setTime = resolveOne(SignatureId::LevelSetTime);
-
-    // Prefer the inherently-authoritative ServerLevel::tick; fall back to
-    // Level::tick + RTTI guard. Never hook both (double application).
-    if (serverLevelTick != nullptr) {
-        api.hookTarget = serverLevelTick;
-        api.hookIsServerLevel = true;
-    } else if (levelTick != nullptr) {
-        api.hookTarget = levelTick;
-        api.hookIsServerLevel = false;
-    } else {
-        logError("no tick anchor resolved (Level::tick & ServerLevel::tick)");
+    }
+    if (tickDirect != nullptr && api.hookTarget == nullptr) {
+        // dlsym fallback for the tick only when the walk failed; time access
+        // has no exported symbol, so the mod stays inert without the walk.
+        api.hookTarget = tickDirect;
+        logInfo("Level::tick via dlsym at 0x%lx (vtable walk failed)",
+                (unsigned long)tickDirect);
+    }
+    if (api.hookTarget == nullptr || api.getTimeRef == nullptr) {
+        logError("Level vtable binding incomplete (hook=%p getTimeRef=%p) "
+                 "— refusing to bind", api.hookTarget, api.getTimeRef);
         return false;
     }
 
-    if (api.getTime == nullptr || api.setTime == nullptr) {
-        logError("time getters/setters unresolved (getTime=%p setTime=%p)",
-                 api.getTime, api.setTime);
-        return false;
-    }
-
-    // RTTI anchor for the authoritative-context guard.
-    api.serverLevelVptr =
-        reinterpret_cast<void *>(findServerLevelVptr(kLib));
-    if (api.serverLevelVptr == nullptr && !api.hookIsServerLevel) {
-        logError("no ServerLevel RTTI anchor and hooking Level::tick — "
-                 "refusing to bind (cannot distinguish authoritative side)");
-        return false;
-    }
+    // ---- RTTI anchor for the authoritative-context guard --------------------
+    const SignatureDefinition &rtiDef =
+        kSignatureDefinitions[static_cast<std::size_t>(SignatureId::ServerLevelRtti)];
+    api.serverLevelVptr = reinterpret_cast<void *>(findClassVptr(
+        kLib, rtiDef.rtiName.data(), 2));
     if (api.serverLevelVptr == nullptr) {
-        logWarn("RTTI anchor missing; trusting ServerLevel::tick hook target");
+        logError("no ServerLevel RTTI anchor — refusing to bind (cannot "
+                 "distinguish authoritative side)");
+        return false;
     }
 
-    logInfo("TimeApi ready: hook=%s at 0x%lx getTime=0x%lx setTime=0x%lx",
-            hookTargetName(api), (unsigned long)api.hookTarget,
-            (unsigned long)api.getTime, (unsigned long)api.setTime);
+    logInfo("TimeApi ready: hook=Level::tick[slot %zu] at 0x%lx "
+            "getTimeRef=0x%lx serverLevelVptr=0x%lx",
+            static_cast<std::size_t>(tickDef.vtableSlot),
+            (unsigned long)api.hookTarget, (unsigned long)api.getTimeRef,
+            (unsigned long)api.serverLevelVptr);
     return true;
 }
 

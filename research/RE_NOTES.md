@@ -83,23 +83,65 @@ fall back to `Level::tick` + RTTI vptr guard. Never both.
 
 ## 4. Runtime binding (`src/tac/re/`)
 
-- `Resolver.cpp` — `/proc/self/maps` module base + r-x range enumeration +
+- `Resolver.cpp` — `/proc/self/maps` module base + r-x/data range enumeration +
   masked AOB scan (identical semantics to the Python verifier; runtime memory
   has relocated pointers, file scan applies RELATIVE relocs — both match).
-- `GameAccess.cpp` — dlsym-first (validated to live inside the game module),
-  AOB fallback (exactly-one-match required), RTTI walk for the ServerLevel
-  vptr, fail-safe binding.
-- `Hooks.cpp` — `pl::memory::hook` detour on the tick; consumes the tick plan
-  (`AcceleratorCore`, atomics) on the game thread; applies
-  `setTime(getTime() + plan)` with int32-safe clamping; guards: null level,
-  non-`ServerLevel` (remote sessions), zero-plan fast path.
+- `GameAccess.cpp` — resolution order:
+  1. build-family guard: the `LevelData::mTime` accessor AOBs must match
+     exactly once (proves the time field is at `LevelData+0x2f0`),
+  2. dlsym on the mangled tick name (honored first; stripped in current
+     builds),
+  3. RTTI vtable-slot binding: `_ZTS5Level` -> `_ZTI` -> `_ZTV` (relocated
+     runtime memory), slot 121 = hook target, slot 81 = `Tick const&`
+     getter; each slot pointer validated executable,
+  4. ServerLevel vptr guard (slot 2 validation) — binding refuses to
+     install hooks without it (fail-safe, never guesses).
+- `Hooks.cpp` — `pl::memory::hook` detour on `Level::tick` (slot 121);
+  consumes the tick plan (`AcceleratorCore`, atomics) on the game thread;
+  dereferences `getCurrentTick(level)` -> `int64_t*` to `mTime` and adds the
+  clamped delta through the same field the engine advances per tick.
+  Guards: null level, non-`ServerLevel` (remote sessions), zero/negative
+  plan, `next < 0` (time never rewinds below 0).
 
 ## 5. Evidence log
 
-- (pending CI run #1) dynsym export status of the target symbols on both
-  builds — will be recorded here verbatim.
-- (pending) RTTI survey + vtable slot correspondence for
-  `Level`/`ServerLevel`/`Dimension`.
-- (pending) verified signature table (`research/signatures.json` status flips
-  to `VERIFIED` only when every entry yields exactly one unique match per
-  build).
+- dynsym export status: all `*etTime*`/`*tick*` game exports are absent —
+  the only hits are v8/webrtc/cohtml/xbox internals. dlsym path is retained
+  for future builds that export them, but both current builds bind through
+  RTTI vtable slots.
+- RTTI survey (RELA-based, `elflib.rtti_survey`), per build:
+
+  | class | 1.26.60.4 ztv | slots | 1.26.66.1 ztv | slots |
+  |---|---|---|---|---|
+  | `Level` | 0x13e0a0e8 | 413 | 0x13e0ac78 | 413 |
+  | `ServerLevel` | 0x13c7b168 | 413 | 0x13c7bcf8 | 413 |
+  | `ClientLevel` | 0x1394f500 | 413 | 0x13950070 | 413 |
+  | `Dimension` | 0x13e0cec8 | 49 | 0x13e0da58 | 49 |
+  | `LevelData` | 0x13e6e738 | 12 | 0x13e6f2c8 | 12 |
+  | `SetTimePacket` | 0x13b7a930 | 18 | 0x13b7b4c0 | 18 |
+
+- Slot mapping rule: `slot = 2 + #virtuals-before-decl` within the ILevel
+  class body (LeviLamina `ILevel.h` declaration order; dtor slot 0,
+  `initialize` slot 1). Empirically confirmed on both builds: slot 2
+  (ServerLevel slot-2 calls Level slot-2), slot 81 = `getCurrentTick`
+  (tail-calls the `&mTime` getter), slot 121 = `tick` (10+ KB dispatcher,
+  zero direct BL callers — purely virtual-dispatched). Header-order mapping
+  for late slots (getTime "134" / setTime "135") DOES NOT match the binary —
+  only slots 2/81/121 are trusted.
+- Time system (verified on both builds): ONE unified int64 counter
+  `LevelData::mTime` at `LevelData+0x2f0` serving game time AND day time.
+  A whole-ELF imm12 scan found no `+0x2f8` day-time field. Accessor cluster
+  at 0x1114e778 (60.4) / 0x1114f260 (66.1): `add x0,x0,#0x2f0; ret`
+  (getter-ref) / `ldr/add/str` increment / `str x1,[x0,#0x2f0]; ret`
+  (setter64). `Level::getCurrentTick` (slot 81) delegates into this getter,
+  so the runtime writes through the authoritative field directly.
+- Verified signature table: `research/signatures.json` (status `VERIFIED`,
+  every entry exactly one unique match per build at the recorded RVA —
+  re-checked by `scripts/re/run_pipeline --mode verify` in CI). Includes the
+  `LevelData` accessor AOBs as a build-family guard: a binary whose time
+  field moved fails the gate and the mod stays inert.
+- Dead ends (do not retry): inline tick self-increment fingerprint (tick has
+  no self-increment; advance lives in the LevelData accessor cluster);
+  SetTimePacket anchoring (ctor fully inlined, handler chain ends in
+  serialization); `doDayLightCycle` / `commands.time.*` string xrefs (resolve
+  to gamerule/command registration only); late ILevel header-order slots.

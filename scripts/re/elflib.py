@@ -160,40 +160,78 @@ class Arm64Elf:
     # ---- RTTI ---------------------------------------------------------------
 
     def rtti_survey(self, class_names: List[str], img: bytearray) -> Dict[str, dict]:
-        """Locates _ZTS/_ZTI/_ZTV for the requested class names.
+        """Locates _ZTS/_ZTI/_ZTV for the requested class names (RELA-based).
 
         Itanium layout:
           _ZTS<Class>: the mangled-name payload string.
           _ZTI<Class>: { typeinfo-vptr, &_ZTS<Class>, ... }
           _ZTV<Class>: [offset-to-top, &_ZTI<Class>, slot0, slot1, ...]
-        Pointers are real vaddr values because RELATIVE relocs are applied.
+
+        IMPORTANT: pointer chains are resolved through the parsed
+        R_AARCH64_RELATIVE relocation table, never by scanning the applied
+        image - the mapped .rela.dyn section itself contains raw addend
+        values that would otherwise produce false pointer hits.
         """
         base = self.image_base()
+        rels = self.relative_relocs()
+        rels_by_addend: Dict[int, List[int]] = {}
+        for off, addend in rels:
+            rels_by_addend.setdefault(addend, []).append(off)
         out: Dict[str, dict] = {}
         for name in class_names:
-            entry = {"zts": 0, "zti": 0, "ztv": 0, "slots": []}
+            entry = {"zts": 0, "zti": 0, "ztv": 0, "slots": [],
+                     "zti_candidates": []}
             needle = name.encode("ascii") + b"\x00"
             zts_idx = img.find(needle)
-            while zts_idx >= 0:
-                # _ZTI holds a pointer to this exact _ZTS address.
+            while zts_idx >= 0 and not entry["ztv"]:
                 candidate_zts = base + zts_idx
-                for hit in find_qword_hits(img, candidate_zts):
-                    zti = base + hit - 8  # name pointer sits at _ZTI+8
-                    for v in find_qword_hits(img, zti):
-                        # v is the &_ZTI slot inside _ZTV == _ZTV+8
-                        entry["zts"] = candidate_zts
-                        entry["zti"] = zti
-                        entry["ztv"] = base + v - 8
+                # _ZTI+8 (the typeinfo name slot) is relocated to &_ZTS.
+                for zti_off in rels_by_addend.get(candidate_zts, []):
+                    zti = zti_off - 8
+                    entry["zts"] = candidate_zts
+                    entry["zti"] = zti
+                    # Every location relocated to &_ZTI is a typeinfo slot:
+                    # the primary vtable, construction-vtable fragments, and
+                    # base-list entries inside other _ZTI objects. Pick the
+                    # candidate whose slot run is the longest (the primary
+                    # vtable), preferring offset-to-top == 0 on ties.
+                    cands = sorted(o - 8 for o in rels_by_addend.get(zti, []))
+                    entry["zti_candidates"] = [hex(c) for c in cands[:8]]
+                    best = None
+                    for cand in cands:
+                        if not self.contains_exec_vtable_run(cand):
+                            continue
+                        run = dump_vtable_slots(self, img, cand)
+                        if len(run) < 8:
+                            continue
+                        ott_off = cand - base
+                        ott = struct.unpack_from("<Q", img, ott_off)[0] \
+                            if 0 <= ott_off <= len(img) - 8 else -1
+                        key = (len(run), 1 if ott == 0 else 0)
+                        if best is None or key > best[0]:
+                            best = (key, cand, len(run))
+                    if best:
+                        entry["ztv"] = best[1]
+                        entry["slots"] = dump_vtable_slots(self, img, best[1])
                         break
-                    if entry["ztv"]:
-                        break
-                if entry["ztv"]:
-                    break
                 zts_idx = img.find(needle, zts_idx + 1)
             if entry["ztv"]:
                 entry["slots"] = dump_vtable_slots(self, img, entry["ztv"])
             out[name] = entry
         return out
+
+    def contains_exec_vtable_run(self, cand: int, need: int = 3) -> bool:
+        """True when >= `need` consecutive RELATIVE-relocated exec slots
+        follow the typeinfo slot at cand+8 (vtable shape check)."""
+        rels = dict()
+        for off, addend in self.relative_relocs():
+            rels[off] = addend
+        addr = cand + 16
+        for _ in range(need):
+            if addr not in rels or not self.contains_exec(rels[addr]):
+                return False
+            addr += 8
+        return True
 
     def close(self) -> None:
         try:
@@ -214,20 +252,52 @@ def find_qword_hits(img: bytearray, value: int, limit: int = 64) -> List[int]:
 
 
 def dump_vtable_slots(elfobj: Arm64Elf, img: bytearray, ztv_vaddr: int,
-                      max_slots: int = 400) -> List[int]:
-    """Dumps the function-pointer slots of a vtable (address point = ztv+16)."""
-    slots: List[int] = []
-    addr = ztv_vaddr + 16
+                      max_slots: int = 1200) -> List[int]:
+    """Dumps the function-pointer slots of a vtable (address point = ztv+16).
+
+    Walks the CONTIGUOUS RUN of R_AARCH64_RELATIVE relocations starting at the
+    typeinfo slot (ztv+8). Slots pointing outside the library (e.g.
+    __cxa_pure_virtual from libc++_shared) are not RELATIVE-relocated; their
+    in-image value is 0 and they are represented as slot value 0 so the slot
+    INDEX positions stay exact. The run ends when a consecutive-slot gap
+    exceeds `max_gap` slots.
+    """
+    rels = elfobj.relative_relocs()
+    by_off = {}
+    for off, addend in rels:
+        by_off[off] = addend
     base = elfobj.image_base()
+    slots: List[int] = []
+    gap = 0
+    max_gap = 12
+    addr = ztv_vaddr + 16
     while len(slots) < max_slots:
         off = addr - base
         if off < 0 or off + 8 > len(img):
             break
-        val = struct.unpack_from("<Q", img, off)[0]
-        if not elfobj.contains_exec(val):
-            break
-        slots.append(val)
+        if addr in by_off:
+            val = by_off[addr]
+            if val == 0 or not elfobj.contains_exec(val):
+                # relocated but not a code pointer (e.g. the next table's
+                # offset-to-top == 0) -> foreign data table ends the run
+                break
+            slots.append(val)
+            gap = 0
+        else:
+            raw = struct.unpack_from("<Q", img, off)[0]
+            if raw == 0:
+                # unresolved external slot (JUMP_SLOT / pure virtual) in-file
+                slots.append(0)
+                gap += 1
+                if gap > max_gap:
+                    break
+            else:
+                # non-relocated nonzero value -> vtable run ended
+                break
         addr += 8
+    # trim trailing external slots
+    while slots and slots[-1] == 0:
+        slots.pop()
     return slots
 
 

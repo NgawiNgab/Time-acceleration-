@@ -1,62 +1,110 @@
 {
-  "status": "PENDING_RE_ANALYSIS",
+  "status": "VERIFIED",
   "anchor": "1.26.66.1",
-  "builds": ["1.26.66.1", "1.26.60.4"],
+  "builds": [
+    "1.26.60.4",
+    "1.26.66.1"
+  ],
+  "verified_date": "2026-12-06",
+  "method": "pyelftools+capstone static analysis of the real arm64-v8a libminecraftpe.so builds (no Ghidra). RTTI chains resolved through the parsed R_AARCH64_RELATIVE relocation table. AOB anchors: exactly one unique match per build at the recorded RVA (re-checked by scripts/re/run_pipeline --mode verify in every CI run). Slot indices cross-validated against the LeviLamina ILevel interface declaration order and empirically (ServerLevel::initialize slot-2 -> Level::initialize slot-2 caller chain; Level::getCurrentTick slot-81 tail-calls the LevelData::mTime getter).",
+  "binaries": {
+    "1.26.60.4": {
+      "sha256": "4e7f97ecf1989edfaa7ca4805acc907a63bd4c56f1b1965079b2c47f63e3a7c4",
+      "size": 342231392
+    },
+    "1.26.66.1": {
+      "sha256": "3c24bf3a20471be41449f1e5cd9354c657995468e412d1631d9828b3f3824892",
+      "size": 342231392
+    }
+  },
   "signatures": [
     {
       "id": "LevelTick",
+      "kind": "rti_slot",
       "name": "Level::tick",
       "mangled": "_ZN5Level4tickEv",
-      "pattern": null,
-      "num_instructions": null,
-      "rvas": {},
-      "verification": {},
-      "status": "PENDING",
-      "evidence": "awaiting CI RE pipeline (dynsym/vtable-slot/string-xref evidence)"
+      "rtti": "5Level",
+      "slot": 121,
+      "rvas": {
+        "1.26.60.4": "0x10b126e8",
+        "1.26.66.1": "0x10b1331c"
+      },
+      "status": "VERIFIED",
+      "evidence": "ILevel vtable slot 121 (= 2 dtor slots + 119 non-dtor virtuals before 'virtual void tick()' in ILevel.h). The slot-121 function is a 10+ KB dispatcher with ZERO direct BL call sites in the whole binary (purely virtual dispatch). The slot-2 'initialize' pairing (ServerLevel slot-2 calls Level slot-2 with the same 8 args) validates the early-slot mapping. ServerLevel does not override slot 121; ClientLevel does (client-side fn, excluded by the ServerLevel vptr guard at runtime)."
     },
     {
-      "id": "ServerLevelTick",
-      "name": "ServerLevel::tick",
-      "mangled": "_ZN11ServerLevel4tickEv",
-      "pattern": null,
-      "num_instructions": null,
-      "rvas": {},
-      "verification": {},
-      "status": "PENDING",
-      "evidence": "awaiting CI RE pipeline"
-    },
-    {
-      "id": "LevelGetTime",
-      "name": "Level::getTime",
-      "mangled": "_ZN5Level7getTimeEv",
-      "pattern": null,
-      "num_instructions": null,
-      "rvas": {},
-      "verification": {},
-      "status": "PENDING",
-      "evidence": "awaiting CI RE pipeline"
-    },
-    {
-      "id": "LevelSetTime",
-      "name": "Level::setTime",
-      "mangled": "_ZN5Level7setTimeEi",
-      "pattern": null,
-      "num_instructions": null,
-      "rvas": {},
-      "verification": {},
-      "status": "PENDING",
-      "evidence": "awaiting CI RE pipeline"
+      "id": "LevelGetCurrentTick",
+      "kind": "rti_slot",
+      "name": "Level::getCurrentTick",
+      "mangled": "_ZNK5Level13getCurrentTickEv",
+      "rtti": "5Level",
+      "slot": 81,
+      "rvas": {
+        "1.26.60.4": "0x10b17534",
+        "1.26.66.1": "0x10b18168"
+      },
+      "status": "VERIFIED",
+      "evidence": "ILevel slot 81 ('virtual ::Tick const& getCurrentTick() const'). The slot-81 function tail-calls the LevelData::mTime reference getter (LevelData+0x2f0, see LevelDataGetTimeRef evidence) - the returned pointer IS the authoritative int64 world-time the engine advances once per tick."
     },
     {
       "id": "ServerLevelRtti",
+      "kind": "data",
       "name": "_ZTS11ServerLevel",
       "mangled": "",
+      "rtti": "11ServerLevel",
+      "slot": 0,
       "pattern": "31 31 53 65 72 76 65 72 4C 65 76 65 6C 00",
-      "num_instructions": null,
-      "rvas": {},
-      "verification": {},
-      "status": "PENDING",
-      "evidence": "RTTI typeinfo-name payload string (data signature; stable across 1.26.6x)"
+      "rvas": {
+        "1.26.60.4": "0x327e7f7",
+        "1.26.66.1": "0x327e8b7"
+      },
+      "status": "VERIFIED",
+      "evidence": "Typeinfo-name payload string '11ServerLevel'. Used at runtime to locate _ZTI/_ZTV11ServerLevel for the authoritative-level vptr guard."
+    },
+    {
+      "id": "LevelDataIncrementTime",
+      "kind": "aob",
+      "name": "LevelData::incrementTick (mTime++)",
+      "mangled": "",
+      "rtti": "9LevelData",
+      "slot": 0,
+      "pattern": "08 78 41 F9 08 05 00 91 08 78 01 F9 C0 03 5F D6",
+      "rvas": {
+        "1.26.60.4": "0x1114e780",
+        "1.26.66.1": "0x1114f268"
+      },
+      "status": "VERIFIED",
+      "evidence": "ldr x8,[x0,#0x2f0]; add x8,x8,#1; str x8,[x0,#0x2f0]; ret - the engine's own per-tick world-time increment on LevelData::mTime (int64 at LevelData+0x2f0). Exactly 1 match in each build. Used as a build-family sanity guard (a build whose tick field moved elsewhere fails this check and the mod stays inert)."
+    },
+    {
+      "id": "LevelDataSetTime64",
+      "kind": "aob",
+      "name": "LevelData::setTime (mTime = x1)",
+      "mangled": "",
+      "rtti": "9LevelData",
+      "slot": 0,
+      "pattern": "08 78 41 F9 08 05 00 91 08 78 01 F9 C0 03 5F D6 01 78 01 F9 C0 03 5F D6",
+      "rvas": {
+        "1.26.60.4": "0x1114e780",
+        "1.26.66.1": "0x1114f268"
+      },
+      "status": "VERIFIED",
+      "evidence": "The increment followed by the int64 setter (str x1,[x0,#0x2f0]; ret). Exactly 1 match in each build."
+    },
+    {
+      "id": "LevelDataGetTimeRef",
+      "kind": "aob",
+      "name": "LevelData::getTimeRef (&mTime)",
+      "mangled": "",
+      "rtti": "9LevelData",
+      "slot": 0,
+      "pattern": "00 C0 0B 91 C0 03 5F D6 08 78 41 F9 08 05 00 91 08 78 01 F9",
+      "rvas": {
+        "1.26.60.4": "0x1114e778",
+        "1.26.66.1": "0x1114f260"
+      },
+      "status": "VERIFIED",
+      "evidence": "add x0,x0,#0x2f0; ret followed by the increment body - the 'Tick const&' reference getter. Exactly 1 match in each build; confirms the +0x2f0 field identity in both builds."
     }
   ]
 }
