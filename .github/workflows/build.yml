@@ -1,0 +1,245 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - "arena/**"
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: Host tests + cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run host unit tests + full-source cross-check
+        run: ./scripts/build_and_test.sh
+
+      - name: Synthetic two-build RE pipeline test (pyelftools + capstone)
+        run: |
+          pip install -r scripts/requirements.txt --quiet
+          python3 -m scripts.re.synthetic_test
+
+  re-analysis:
+    name: RE pipeline (fetch + analyze + signatures)
+    runs-on: ubuntu-latest
+    needs: tests
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install RE toolchain (pyelftools + capstone + gdown; no Ghidra)
+        run: pip install -r scripts/requirements.txt
+
+      - name: Fetch libminecraftpe.so (Drive -> release-asset fallback)
+        id: fetchlibs
+        run: |
+          set -o pipefail
+          mkdir -p build/re
+          if python3 -m scripts.re.run_pipeline --mode fetch --work build/re \
+              2>&1 | tee build/re-fetch.log; then
+            echo "source=gdrive" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tail -n 15 build/re-fetch.log | sed 's/^/::error::gdrive fetch: /'
+          echo "::notice::gdown failed; falling back to cached re-libs release assets"
+          if ! gh release download re-libs -R "$GITHUB_REPOSITORY" \
+                -D build/re-releaselibs -p '*' --clobber; then
+            echo "::error::no cached re-libs release assets either; game binaries unavailable"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import hashlib, json, shutil
+          from pathlib import Path
+          work = Path("build/re"); rel = Path("build/re-releaselibs")
+          doc = {}
+          for v in ("1.26.60.4", "1.26.66.1"):
+              d = work / v; d.mkdir(parents=True, exist_ok=True)
+              src = next(rel.glob(f"*{v}*.so"))
+              dst = d / "libminecraftpe.so"
+              shutil.copyfile(src, dst)
+              h = hashlib.sha256(dst.read_bytes()).hexdigest()
+              doc[v] = {"version": v, "path": str(dst), "size": dst.stat().st_size,
+                        "sha256": h, "machine": "AArch64", "abi": "arm64-v8a",
+                        "source": "release-fallback"}
+              print(f"[fetch-fallback] {v}: {dst.stat().st_size} sha256={h}")
+          (work / "fetched.json").write_text(json.dumps(doc, indent=2))
+          PY
+          echo "source=release-fallback" >> "$GITHUB_OUTPUT"
+
+      - name: Static analysis report (RTTI / vtables / xrefs / dynsym)
+        run: |
+          mkdir -p build/re
+          python3 -m scripts.re.run_pipeline --mode analyze --work build/re \
+            2>&1 | tee build/re-analyze.log \
+            || { tail -n 15 build/re-analyze.log | sed 's/^/::error::analyze: /'; exit 1; }
+
+      - name: Generate cross-version AOB signatures (dlsym-first, AOB fallback)
+        run: |
+          mkdir -p build/re
+          python3 -m scripts.re.run_pipeline --mode generate --work build/re \
+            2>&1 | tee build/re-generate.log \
+            || { tail -n 15 build/re-generate.log | sed 's/^/::error::generate: /'; exit 1; }
+
+      - name: Verification gate (exactly 1 unique match per build at the RVA)
+        run: |
+          mkdir -p build/re
+          python3 -m scripts.re.run_pipeline --mode verify --work build/re \
+            2>&1 | tee build/re-verify.log \
+            || { tail -n 15 build/re-verify.log | sed 's/^/::error::verify: /'; exit 1; }
+
+      - name: Regenerate SignatureTable.inc (SSOT drift check)
+        run: |
+          python3 -m scripts.re.gen_header
+          if ! git diff --exit-code -- src/tac/re/SignatureTable.inc; then
+            echo "::warning::SignatureTable.inc drifted from research/signatures.json"
+          fi
+
+      - name: Publish verified signatures (write-back on push)
+        if: success() && github.event_name == 'push'
+        run: |
+          if git diff --quiet -- research/signatures.json src/tac/re/SignatureTable.inc; then
+            echo "::notice::no signature drift to publish"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add research/signatures.json src/tac/re/SignatureTable.inc
+          git commit -m "RE pipeline: verified cross-version signatures (run $GITHUB_RUN_ID)"
+          git push origin HEAD:"$GITHUB_REF_NAME"
+
+      - name: Cache extracted libs as release assets (future fallback seed)
+        if: success() && steps.fetchlibs.outputs.source == 'gdrive'
+        run: |
+          if gh release view re-libs -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::re-libs release already exists"
+          else
+            gh release create re-libs -R "$GITHUB_REPOSITORY" \
+              -t "RE library cache" \
+              -n "Extracted libminecraftpe.so builds used by the RE pipeline fallback" \
+              --latest=false
+          fi
+          gh release upload re-libs -R "$GITHUB_REPOSITORY" --clobber \
+              build/re/1.26.66.1/libminecraftpe.so#1.26.66.1-libminecraftpe.so \
+              build/re/1.26.60.4/libminecraftpe.so#1.26.60.4-libminecraftpe.so
+
+      - name: Upload RE evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: re-evidence
+          path: |
+            build/re/fetched.json
+            build/re/analysis.json
+            build/re/*/manifest.json
+            research/signatures.json
+          if-no-files-found: warn
+
+  native:
+    name: arm64-v8a build + levipack
+    runs-on: ubuntu-latest
+    needs: tests
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install zip
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      # Runner images may not carry sdkmanager on PATH anymore — bootstrap
+      # cmdline-tools from dl.google.com if needed, then install the NDK.
+      - name: Bootstrap Android cmdline-tools
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/clt.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          echo "::notice::cmdline-tools ready at $SDKM"
+
+      - name: Install Android NDK
+        run: |
+          NDK_ROOT=""
+          # 1) Reuse a preinstalled NDK when present (fastest).
+          if [ -d "$ANDROID_HOME/ndk" ]; then
+            for v in $(ls -1 "$ANDROID_HOME/ndk" | sort -V | tail -3); do
+              if [ -x "$ANDROID_HOME/ndk/$v/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ] || \
+                 [ -x "$ANDROID_HOME/ndk/$v/bin/clang++" ] || \
+                 [ -x "$ANDROID_HOME/ndk/$v/toolchain/llvm/bin/clang++" ]; then
+                NDK_ROOT="$ANDROID_HOME/ndk/$v"; break
+              fi
+            done
+          fi
+          # 2) Fall back to downloading r28b.
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT="$ANDROID_HOME/android-ndk-r28b"
+            curl -fsSL -o /tmp/ndk.zip \
+              "https://dl.google.com/android/repository/android-ndk-r28b-linux.zip"
+            unzip -q /tmp/ndk.zip -d "$ANDROID_HOME"
+            rm -f /tmp/ndk.zip
+          fi
+          CLANG="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          [ -x "$CLANG" ] || CLANG="$NDK_ROOT/toolchain/llvm/bin/clang++"
+          [ -x "$CLANG" ] || CLANG="$NDK_ROOT/bin/clang++"
+          [ -x "$CLANG" ] || { echo "::error::NDK clang++ missing"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          "$CLANG" --version
+
+      - name: Build native lib + package
+        run: ./scripts/build_and_test.sh --native
+
+      - name: Audit packaged arm64-v8a dynamic symbols
+        run: |
+          unzip -q build/TimeAcceleration-1.0.0.levipack -d build/pkg-audit
+          NDK_CLANG="$(find "$ANDROID_NDK_HOME" -name 'clang++' -path '*bin*' | head -1)"
+          ./scripts/audit_preloader_symbols.sh \
+              build/pkg-audit/TimeAcceleration/libTimeAcceleration.so \
+              "$NDK_CLANG" -target aarch64-linux-android28 -std=c++20
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TimeAcceleration-levipack
+          path: build/TimeAcceleration-1.0.0.levipack
+          if-no-files-found: error
+
+  release:
+    name: Publish levipack release
+    runs-on: ubuntu-latest
+    needs: native
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TimeAcceleration-levipack
+          path: .
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TimeAcceleration-1.0.0.levipack

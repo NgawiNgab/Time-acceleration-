@@ -1,0 +1,6 @@
+build/
+*.levipack
+__pycache__/
+*.pyc
+codegen/
+google_drive/
