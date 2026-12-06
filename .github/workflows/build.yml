@@ -52,6 +52,7 @@ jobs:
         id: fetchlibs
         run: |
           set -o pipefail
+          mkdir -p build/re
           if python3 -m scripts.re.run_pipeline --mode fetch --work build/re \
               2>&1 | tee build/re-fetch.log; then
             echo "source=gdrive" >> "$GITHUB_OUTPUT"
@@ -85,18 +86,21 @@ jobs:
 
       - name: Static analysis report (RTTI / vtables / xrefs / dynsym)
         run: |
+          mkdir -p build/re
           python3 -m scripts.re.run_pipeline --mode analyze --work build/re \
             2>&1 | tee build/re-analyze.log \
             || { tail -n 15 build/re-analyze.log | sed 's/^/::error::analyze: /'; exit 1; }
 
       - name: Generate cross-version AOB signatures (dlsym-first, AOB fallback)
         run: |
+          mkdir -p build/re
           python3 -m scripts.re.run_pipeline --mode generate --work build/re \
             2>&1 | tee build/re-generate.log \
             || { tail -n 15 build/re-generate.log | sed 's/^/::error::generate: /'; exit 1; }
 
       - name: Verification gate (exactly 1 unique match per build at the RVA)
         run: |
+          mkdir -p build/re
           python3 -m scripts.re.run_pipeline --mode verify --work build/re \
             2>&1 | tee build/re-verify.log \
             || { tail -n 15 build/re-verify.log | sed 's/^/::error::verify: /'; exit 1; }
