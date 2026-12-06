@@ -37,12 +37,14 @@ def verify(doc: dict, builds: Dict[str, Arm64Elf]) -> bool:
         if not pattern_str:
             print(f"{entry['id']:<24}{'-':<14}{'-':>8}  {'-':<12}MISSING PATTERN")
             ok = False
+            print(f"::error::signature {entry['id']}: MISSING PATTERN")
             continue
         pb, pm = aob.ida_pattern_to_bytes(pattern_str)
         for bname in doc.get("builds", []):
             if bname not in builds:
                 print(f"{entry['id']:<24}{bname:<14}{'-':>8}  {'-':<12}NO BINARY")
                 ok = False
+                print(f"::error::signature {entry['id']}: no binary for {bname}")
                 continue
             elfobj = builds[bname]
             res = aob.verify_bytes_pattern(elfobj, pb, pm,
@@ -52,6 +54,12 @@ def verify(doc: dict, builds: Dict[str, Arm64Elf]) -> bool:
             print(f"{entry['id']:<24}{bname:<14}{res['matches']:>8}  "
                   f"{hex(res['first']) if res['first'] else '-':<12}"
                   f"{'OK' if good else 'FAIL'}")
+            if not good:
+                why = (f"{res['matches']} matches (need exactly 1)"
+                       if res["matches"] != 1 else
+                       "first hit not at expected RVA "
+                       f"{entry.get('rvas', {}).get(bname)}")
+                print(f"::error::signature {entry['id']} on {bname}: FAIL — {why}")
     return ok
 
 

@@ -53,6 +53,28 @@ def main() -> None:
     work = Path(args.work)
     versions = sorted(DRIVE_PARTS.keys())
 
+    # Wrap the whole orchestration so that *any* fatal error surfaces as a
+    # ::error:: workflow annotation with the tail of the traceback (GH log
+    # blobs are frequently unreachable from sandboxed tooling; annotations
+    # come through the check-run API instead).
+    try:
+        _dispatch(args, work, versions)
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+
+        tb = traceback.format_exc()
+        print(tb)
+        lines = tb.strip().splitlines()
+        tail = lines[-6:]
+        for line in tail:
+            print(f"::error::re-pipeline: {line[:400]}")
+        sys.exit(1)
+
+
+def _dispatch(args, work, versions) -> None:
+
     if args.mode == "fetch":
         print(json.dumps(ensure_fetched(work, versions), indent=2))
         return
@@ -77,6 +99,10 @@ def main() -> None:
     if args.mode == "generate":
         builds = {v: Arm64Elf(fetched[v]["path"]) for v in versions}
         targets = gen_signatures.auto_targets_from_dynsym(builds, versions[0])
+        if not targets:
+            print("::notice::no target symbol is dynsym-exported in every "
+                  "build — signatures must be derived from RTTI/xref targets "
+                  "(see analysis.json)")
         entries = []
         for t in targets:
             print(f"\n[gen] {t['id']} rvas={t['rvas']}")

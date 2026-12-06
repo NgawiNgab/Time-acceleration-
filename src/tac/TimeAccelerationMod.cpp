@@ -85,6 +85,27 @@ void unregisterModmenuButton(std::string_view buttonId) {
     }
 }
 
+// setModuleEnabled(std::string_view, bool) — dlsym'd for the same ABI-flavor
+// reason as the unregister pair (keeps every link-time pl:: import free of
+// std-type mangles so dlopen cannot fail on a toolchain variance).
+void syncModmenuModuleEnabled(std::string_view moduleId, bool enabled) {
+    using Fn = void (*)(std::string_view, bool);
+    static const auto fn = resolveAnyOf<Fn>({
+        "_ZN2pl7modmenu16setModuleEnabledESt17basic_string_viewIcSt11char_"
+        "traitsIcEEb",
+        "_ZN2pl7modmenu16setModuleEnabledENSt3__117basic_string_viewIcNS1_"
+        "11char_traitsIcEEEEb",
+        "_ZN2pl7modmenu16setModuleEnabledENSt6__ndk117basic_string_viewIcNS1_"
+        "11char_traitsIcEEEEb",
+    });
+    if (fn != nullptr) {
+        fn(moduleId, enabled);
+    } else {
+        re::logWarn("pl::modmenu::setModuleEnabled unavailable; menu stays "
+                    "in its own state");
+    }
+}
+
 } // namespace
 
 TimeAccelerationMod &TimeAccelerationMod::instance() {
@@ -137,7 +158,7 @@ void TimeAccelerationMod::setEnabled(bool on, const char *source) {
     // Sync the ModMenu UI (SSOT) — guard against launcher echo callbacks.
     if (mMenuRegistered && !mSyncingMenu) {
         mSyncingMenu = true;
-        pl::modmenu::setModuleEnabled(kMainModuleId, on);
+        syncModmenuModuleEnabled(kMainModuleId, on);
         mSyncingMenu = false;
     }
 

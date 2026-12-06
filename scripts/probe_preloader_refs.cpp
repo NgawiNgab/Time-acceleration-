@@ -19,11 +19,11 @@ const void *const kRuntimeRefs[] = {
 
     // pl::modmenu registry. registerModule/registerButton take (const
     // ModuleInfo&) / (const ButtonInfo&) — std-type-free mangles, stable
-    // across libc++ flavors. The unregister* pair takes std::string_view
-    // (ABI-flavor-dependent mangle) and is resolved via dlsym at runtime.
+    // across libc++ flavors. Everything that takes std::string_view
+    // (setModuleEnabled, unregisterModule, unregisterButton) is resolved via
+    // dlsym at runtime and must NOT appear as a link-time undef.
     reinterpret_cast<const void *>(&pl::modmenu::registerModule),
     reinterpret_cast<const void *>(&pl::modmenu::registerButton),
-    reinterpret_cast<const void *>(&pl::modmenu::setModuleEnabled),
 
     // pl::memory hooking.
     reinterpret_cast<const void *>(&pl::memory::hook),

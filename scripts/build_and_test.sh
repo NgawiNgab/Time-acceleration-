@@ -45,7 +45,7 @@ g++ -std=c++20 -O2 -fno-strict-aliasing -fPIC -shared \
     -I third_party/fmt/include \
     ${SOURCES} -o build/libTimeAcceleration_host.so
 echo "cross-check OK"
-./scripts/audit_preloader_symbols.sh build/libTimeAcceleration_host.so
+./scripts/audit_preloader_symbols.sh build/libTimeAcceleration_host.so g++ -std=c++20
 
 if [[ "${1:-}" != "--native" ]]; then
     echo "== done (tests + cross-check) =="
